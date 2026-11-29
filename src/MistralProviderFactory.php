@@ -40,6 +40,7 @@ final class MistralProviderFactory extends AbstractProviderFactory
             new Setting('api_key', true, 'Mistral API key'),
             new Setting('model', false, 'Default model, used when a request names none'),
             new Setting('max_tokens', false, 'Default output ceiling, used when a request sets none'),
+            ...$this->timeoutSettings(),
         ];
     }
 
@@ -49,6 +50,7 @@ final class MistralProviderFactory extends AbstractProviderFactory
             'apiKey' => $values->string('api_key'),
             'defaultModel' => $values->stringOrNull('model'),
             'defaultMaxTokens' => $values->intOrNull('max_tokens'),
+            'timeouts' => $values->timeouts(),
         ]));
     }
 }

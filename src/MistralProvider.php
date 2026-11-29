@@ -22,6 +22,7 @@ use PapiAI\Core\EmbeddingResponse;
 use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
+use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
 use PapiAI\Core\Role;
@@ -68,11 +69,13 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      * @param string $apiKey          Mistral API key for Bearer token authentication
      * @param string $defaultModel    Model to use when not specified in options
      * @param int    $defaultMaxTokens Maximum output tokens when not specified in options
+     * @param Timeouts $timeouts How long to wait on the network
      */
     public function __construct(
         private readonly string $apiKey,
         private readonly string $defaultModel = self::MODEL_MISTRAL_LARGE,
         private readonly int $defaultMaxTokens = 4096,
+        private readonly Timeouts $timeouts = new Timeouts(),
     ) {
     }
 
@@ -361,6 +364,14 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
     }
 
     /**
+     * The URL chat and streaming post to. Protected so a test double can point it elsewhere.
+     */
+    protected function chatUrl(): string
+    {
+        return self::API_URL;
+    }
+
+    /**
      * Send a synchronous POST request to the Mistral chat completions endpoint.
      *
      * @param array $payload JSON-encodable request body
@@ -374,7 +385,7 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      */
     protected function request(array $payload): array
     {
-        $ch = curl_init(self::API_URL);
+        $ch = curl_init($this->chatUrl());
 
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
@@ -385,8 +396,10 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
                 'Authorization: Bearer ' . $this->apiKey,
             ],
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -456,7 +469,7 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      */
     protected function streamRequest(array $payload): Generator
     {
-        $ch = curl_init(self::API_URL);
+        $ch = curl_init($this->chatUrl());
 
         $buffer = '';
         curl_setopt_array($ch, [
@@ -472,8 +485,10 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
                 return strlen($data);
             },
         ]);
+        $this->timeouts->applyToStream($ch);
 
         curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
 
         yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
     }
@@ -541,8 +556,10 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
                 'Authorization: Bearer ' . $this->apiKey,
             ],
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
