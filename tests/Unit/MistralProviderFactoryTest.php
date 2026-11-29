@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 use PapiAI\Core\Exception\ConfigurationException;
 use PapiAI\Core\Factory\ComposerDiscovery;
+use PapiAI\Core\Http\Timeouts;
 use PapiAI\Mistral\MistralProvider;
 use PapiAI\Mistral\MistralProviderFactory;
 
@@ -37,7 +38,7 @@ describe('MistralProviderFactory', function () {
     });
 
     it('takes what the constructor takes', function () {
-        expect(array_map(fn ($setting) => $setting->name, $this->factory->settings()))->toBe(['api_key', 'model', 'max_tokens']);
+        expect(array_map(fn ($setting) => $setting->name, $this->factory->settings()))->toBe(['api_key', 'model', 'max_tokens', 'connect_timeout', 'timeout', 'stream_idle_timeout']);
     });
 
     it('builds the provider from its settings', function () {
@@ -57,6 +58,16 @@ describe('MistralProviderFactory', function () {
         $provider = $this->factory->create(['api_key' => 'k']);
 
         expect(($this->property)($provider, 'defaultModel'))->toBe(MistralProvider::MODEL_MISTRAL_LARGE);
+    });
+
+    it('takes its timeouts from the settings, in seconds', function () {
+        $provider = $this->factory->create(['api_key' => 'k', 'connect_timeout' => 5, 'timeout' => 120, 'stream_idle_timeout' => 30]);
+
+        expect(($this->property)($provider, 'timeouts'))->toEqual(new Timeouts(connect: 5, total: 120, idle: 30));
+    });
+
+    it('keeps the usual timeouts when none is set', function () {
+        expect(($this->property)($this->factory->create(['api_key' => 'k']), 'timeouts'))->toEqual(new Timeouts());
     });
 
     it('refuses to build without its required settings', function () {
