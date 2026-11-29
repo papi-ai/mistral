@@ -18,10 +18,14 @@ use Generator;
 use PapiAI\Core\Contracts\EmbeddingProviderInterface;
 use PapiAI\Core\Contracts\NamedToolSelectableInterface;
 use PapiAI\Core\Contracts\ProviderInterface;
+use PapiAI\Core\Contracts\TransportInterface;
 use PapiAI\Core\EmbeddingResponse;
 use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
+use PapiAI\Core\Http\CurlTransport;
+use PapiAI\Core\Http\HttpRequest;
+use PapiAI\Core\Http\ProviderTransport;
 use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
@@ -40,8 +44,8 @@ use RuntimeException;
  * API format. Supports chat completions, streaming, tool calling, vision (multimodal),
  * structured JSON output, and text embeddings.
  *
- * Authentication is via Bearer token in the Authorization header. All HTTP is done with
- * ext-curl directly, with no HTTP abstraction layer.
+ * Authentication is via Bearer token in the Authorization header. All HTTP goes through core's transport,
+ * which uses ext-curl unless another is given.
  *
  * Supported models:
  *   - mistral-large-latest (general-purpose, tool use, vision, structured output)
@@ -63,6 +67,8 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
     public const MODEL_MISTRAL_MEDIUM = MistralModel::Medium->value;
     public const MODEL_MISTRAL_EMBED = MistralModel::Embed->value;
 
+    private readonly ProviderTransport $http;
+
     /**
      * Create a new Mistral provider instance.
      *
@@ -70,13 +76,16 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      * @param string $defaultModel    Model to use when not specified in options
      * @param int    $defaultMaxTokens Maximum output tokens when not specified in options
      * @param Timeouts $timeouts How long to wait on the network
+     * @param TransportInterface|null $transport What carries the requests; a CurlTransport with those timeouts unless given
      */
     public function __construct(
         private readonly string $apiKey,
         private readonly string $defaultModel = self::MODEL_MISTRAL_LARGE,
         private readonly int $defaultMaxTokens = 4096,
         private readonly Timeouts $timeouts = new Timeouts(),
+        ?TransportInterface $transport = null,
     ) {
+        $this->http = new ProviderTransport($this->getName(), $transport ?? new CurlTransport($timeouts));
     }
 
     /**
@@ -94,7 +103,7 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      */
     public function chat(array $messages, array $options = []): Response
     {
@@ -114,7 +123,7 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      *
      * @return iterable<StreamChunk> Stream of text chunks, ending with a completion marker
      *
-     * @throws RuntimeException When the cURL request fails
+     * @throws RuntimeException When the request gets no answer
      */
     public function stream(array $messages, array $options = []): iterable
     {
@@ -145,7 +154,7 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      */
     public function embed(string|array $input, array $options = []): EmbeddingResponse
     {
@@ -381,31 +390,18 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      */
     protected function request(array $payload): array
     {
-        $ch = curl_init($this->chatUrl());
-
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("Mistral API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $this->chatUrl(),
+            ['Content-Type: application/json', 'Authorization: Bearer ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
 
@@ -469,33 +465,29 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      */
     protected function streamRequest(array $payload): Generator
     {
-        $ch = curl_init($this->chatUrl());
+        $stream = $this->http->stream(new HttpRequest(
+            'POST',
+            $this->chatUrl(),
+            ['Content-Type: application/json', 'Authorization: Bearer ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
 
-        $buffer = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-            CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$buffer) {
-                $buffer .= $data;
+        if ($stream->status >= 400) {
+            yield from $this->eventsIn($stream->status, '', $stream->body());
 
-                return strlen($data);
-            },
-        ]);
-        $this->timeouts->applyToStream($ch);
+            return;
+        }
 
-        curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-
-        yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
+        foreach ($stream->lines() as $line) {
+            yield from $this->eventsIn($stream->status, '', $line);
+        }
     }
 
     /**
      * The events of a streamed response, or the failure that came in their place: a request
      * that never reached the API, or one it refused.
+     *
+     * @param string $transportError Deprecated: the transport reports a request that got no answer, so nothing is passed here
      *
      * @return Generator<int, array<array-key, mixed>>
      */
@@ -541,31 +533,18 @@ class MistralProvider implements ProviderInterface, EmbeddingProviderInterface, 
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      */
     protected function embeddingRequest(array $payload): array
     {
-        $ch = curl_init(self::EMBEDDINGS_API_URL);
-
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("Mistral Embeddings API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            self::EMBEDDINGS_API_URL,
+            ['Content-Type: application/json', 'Authorization: Bearer ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
 
